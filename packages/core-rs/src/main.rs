@@ -356,8 +356,44 @@ struct Cli {
 
     // ── Route discovery (uses reqwest — no browser needed for sitemaps/robots) ─
     info!("Starting route discovery...");
-    let (initial_routes, _disc_client, robots_rules) =
+    let (mut initial_routes, _disc_client, robots_rules) =
         resolve_reportable_routes(&config).await.context("Route discovery failed")?;
+
+    // If the crawler is enabled and the start page itself was rejected by include/exclude
+    // filters, fetch it once for its links without auditing it or counting it toward max_routes.
+    if config.scanner.crawler {
+        let start_path = unlighthouse_rs::util::url_to_path(&config.site);
+        if !unlighthouse_rs::discovery::routes::passes_filters(
+            &start_path,
+            &config.scanner.include,
+            &config.scanner.exclude,
+        ) {
+            info!(
+                url = %config.site,
+                "Start page is outside route filters; fetching links for discovery only"
+            );
+            match browser.inspect_html(&config.site).await {
+                Ok((_seo, discovered_links)) => {
+                    let mut seen_ids: std::collections::HashSet<String> =
+                        initial_routes.iter().map(|r| r.id.clone()).collect();
+                    let extra = unlighthouse_rs::discovery::routes::filter_discovered_links(
+                        &discovered_links,
+                        &config,
+                        &robots_rules,
+                        &mut seen_ids,
+                        initial_routes.len(),
+                    );
+                    if !extra.is_empty() {
+                        info!("Discovered {} matching routes from start page", extra.len());
+                        initial_routes.extend(extra);
+                    }
+                }
+                Err(e) => {
+                    warn!(url = %config.site, error = %e, "Failed to inspect start page for link discovery");
+                }
+            }
+        }
+    }
 
     info!("Discovered {} initial routes", initial_routes.len());
     *state.robots_rules.write().await = robots_rules;

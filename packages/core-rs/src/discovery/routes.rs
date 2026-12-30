@@ -39,20 +39,19 @@ pub fn normalise_route(url: &str, site: &str) -> NormalisedRoute {
     }
 }
 
-
-/// Apply include/exclude filters to a path.
+/// Apply include/exclude filters to a path (`exclude` wins if both match).
 pub fn passes_filters(path: &str, include: &[String], exclude: &[String]) -> bool {
-    // If include list is set, path must match at least one
-    if !include.is_empty() {
-        let matches_include = include.iter().any(|pat| path_matches(path, pat));
-        if !matches_include {
-            return false;
-        }
-    }
     // If exclude list is set, path must not match any
     if !exclude.is_empty() {
         let matches_exclude = exclude.iter().any(|pat| path_matches(path, pat));
         if matches_exclude {
+            return false;
+        }
+    }
+    // If include list is set, path must match at least one
+    if !include.is_empty() {
+        let matches_include = include.iter().any(|pat| path_matches(path, pat));
+        if !matches_include {
             return false;
         }
     }
@@ -266,6 +265,43 @@ pub async fn resolve_reportable_routes(
     Ok((routes, client, robots_rules))
 }
 
+/// Filter and normalise raw `discovered_links` into [`NormalisedRoute`]s,
+/// skipping non-same-origin, non-HTML, robots-disallowed, or filter-rejected paths,
+/// and respecting `max_routes` and existing `seen_ids`.
+pub fn filter_discovered_links(
+    discovered_links: &[String],
+    config: &Config,
+    robots_rules: &[RobotsRule],
+    seen_ids: &mut HashSet<String>,
+    current_count: usize,
+) -> Vec<NormalisedRoute> {
+    let max = config.scanner.max_routes.unwrap_or(usize::MAX);
+    let mut added = Vec::new();
+    for href in discovered_links {
+        if current_count + added.len() >= max {
+            break;
+        }
+        if !is_same_origin(&config.site, href) {
+            continue;
+        }
+        let new_route = normalise_route(href, &config.site);
+        if !is_html_path(&new_route.path) {
+            continue;
+        }
+        if let Some(rule) = match_path_to_rule(&new_route.path, robots_rules) {
+            if !rule.allow {
+                continue;
+            }
+        }
+        if passes_filters(&new_route.path, &config.scanner.include, &config.scanner.exclude)
+            && seen_ids.insert(new_route.id.clone())
+        {
+            added.push(new_route);
+        }
+    }
+    added
+}
+
 /// Group key: take up to two path segments to identify a "route group".
 /// e.g. /blog/post-1 and /blog/post-2 both get group key "/blog".
 fn path_group_key(path: &str) -> String {
@@ -447,5 +483,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(crawled, vec![format!("{site}/contact")]);
+    }
+
+    #[test]
+    fn test_filter_discovered_links_from_excluded_start_page() {
+        let mut config = Config {
+            site: "https://example.com".to_string(),
+            ..Default::default()
+        };
+        config.scanner.include = vec!["/docs".to_string()];
+        config.scanner.exclude = vec!["/docs/private".to_string()];
+        config.scanner.max_routes = Some(2);
+
+        // Start page "/" is outside include
+        assert!(!passes_filters("/", &config.scanner.include, &config.scanner.exclude));
+
+        let links = vec![
+            "https://example.com/".to_string(),
+            "https://example.com/about".to_string(),
+            "https://other.com/docs/ext".to_string(),
+            "https://example.com/docs/private/keys".to_string(),
+            "https://example.com/docs/style.css".to_string(),
+            "https://example.com/docs/intro".to_string(),
+            "https://example.com/docs/guide".to_string(),
+            "https://example.com/docs/overflow".to_string(),
+        ];
+
+        let mut seen = HashSet::new();
+        let added = filter_discovered_links(&links, &config, &[], &mut seen, 0);
+        let paths: Vec<&str> = added.iter().map(|r| r.path.as_str()).collect();
+        // Start page is not included and does not count toward max_routes=2
+        assert_eq!(paths, vec!["/docs/intro", "/docs/guide"]);
     }
 }
